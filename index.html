@@ -50,6 +50,7 @@
     <div class="row" style="margin-top:8px"><input id="cmdText" type="text" placeholder="Type a command and press Enter" autocomplete="off" style="margin:0"><button id="cmdGo" style="margin:0">Go</button><button id="cmdMic" class="alt" style="margin:0" title="Speak">🎤</button></div>
     <div class="row" style="margin-top:6px"><span class="small">Voice language</span>
       <select id="cmdLang"><option value="en-US">English</option><option value="fr-FR">Français</option></select></div>
+    <div class="row" style="margin-top:6px"><span class="small">YouTube API key (optional, makes "play ..." reliable)</span><input id="ytKey" type="password" placeholder="paste key" autocomplete="off" style="margin:0"></div>
     <div id="cmdOut" class="small" style="margin-top:8px"></div>
     <div id="cmdHist" class="small" style="margin-top:6px"></div>
   </section>
@@ -928,6 +929,39 @@ $('notif').onclick = () => {
     return found ? Math.round(sec) : 0;
   }
   function fmtDur(s) { const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return [h ? h + ' h' : '', m ? m + ' min' : '', x ? x + ' s' : ''].filter(Boolean).join(' '); }
+
+  const FETCH_TIMEOUT = 6000;
+  function tfetch(url) {
+    const c = new AbortController(); const id = setTimeout(() => c.abort(), FETCH_TIMEOUT);
+    return fetch(url, { signal: c.signal }).then(r => { clearTimeout(id); if (!r.ok) throw new Error(r.status); return r.json(); });
+  }
+  function pick(list) {          // list of {id,title,len}; prefer a normal song length
+    const ok = list.filter(x => x.id && (!x.len || (x.len >= 60 && x.len <= 900)));
+    return (ok[0] || list.find(x => x.id)) || null;
+  }
+  async function searchYouTube(q) {
+    const key = (localStorage.getItem('ytApiKey') || '').trim();
+    if (key) {
+      try {
+        const j = await tfetch('https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&maxResults=5&q=' + encodeURIComponent(q) + '&key=' + encodeURIComponent(key));
+        const r = pick((j.items || []).map(i => ({ id: i.id && i.id.videoId, title: i.snippet && i.snippet.title })));
+        if (r) return r;
+      } catch (e) { /* fall through to the public servers */ }
+    }
+    const piped = ['https://pipedapi.kavin.rocks', 'https://pipedapi.adminforge.de', 'https://api.piped.private.coffee'];
+    const inv = ['https://yewtu.be', 'https://inv.nadeko.net', 'https://invidious.nerdvpn.de'];
+    const tries = [
+      ...piped.map(b => tfetch(b + '/search?filter=videos&q=' + encodeURIComponent(q)).then(j => {
+        const r = pick((j.items || []).map(i => ({ id: ((i.url || '').match(/[?&]v=([\w-]{11})/) || [])[1], title: i.title, len: i.duration })));
+        if (!r) throw new Error('none'); return r; })),
+      ...inv.map(b => tfetch(b + '/api/v1/search?type=video&q=' + encodeURIComponent(q)).then(j => {
+        const r = pick((Array.isArray(j) ? j : []).map(i => ({ id: i.videoId, title: i.title, len: i.lengthSeconds })));
+        if (!r) throw new Error('none'); return r; }))
+    ];
+    try { return await Promise.any(tries); } catch (e) { return null; }
+  }
+  $('ytKey').value = localStorage.getItem('ytApiKey') || '';
+  $('ytKey').onchange = () => { try { localStorage.setItem('ytApiKey', $('ytKey').value.trim()); } catch (e) {} };
   const isOn = () => !!(device && device.gatt && device.gatt.connected);
 
   async function send(t) { await writeCtrl(t); }
@@ -950,14 +984,22 @@ $('notif').onclick = () => {
     }
     const song = text.match(/^(?:please\s+)?(?:can you\s+)?(?:play|put on|listen to|joue|jouer|mets)\s+(?:the song\s+|la chanson\s+)?(.+)$/i);
     if (song && !has(/\bgif\b|\btimer\b/)) {
-      let q = song[1].replace(/\s+(?:on|sur)\s+youtube\s*$/i, '').trim();
+      const q = song[1].replace(/\s+(?:on|sur)\s+youtube\s*$/i, '').trim();
       let title = q, artist = '';
       const by = q.match(/^(.+?)\s+(?:by|de|par)\s+(.+)$/i);
       if (by) { title = by[1].trim(); artist = by[2].trim(); }
       $('ytTitle').value = title; $('ytArtist').value = artist;
-      const link = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(q + ' official audio');
-      $('cmdOut').innerHTML = 'Song: <b>' + title.replace(/</g, '&lt;') + '</b>' + (artist ? ' by ' + artist.replace(/</g, '&lt;') : '') + '. <a href="' + link + '" target="_blank" rel="noopener">Search it on YouTube</a>, copy the video link, then paste it in the YouTube box below and press "Load song + lyrics".';
-      return 'Title and artist filled in below. Open the YouTube search link, copy the video link, paste it, then Load.';
+      $('cmdOut').textContent = 'Searching YouTube for "' + q + '"...';
+      const hit = await searchYouTube(q + (artist ? '' : ' official audio'));
+      if (!hit) {
+        const link = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(q + ' official audio');
+        $('cmdOut').innerHTML = 'I could not search YouTube from here (public search servers are blocked or down). <a href="' + link + '" target="_blank" rel="noopener">Open the YouTube search</a>, copy the video link and paste it in the YouTube box. Tip: a free YouTube API key (below) makes this automatic.';
+        return 'Search failed. Title and artist are filled in below.';
+      }
+      $('ytUrl').value = 'https://www.youtube.com/watch?v=' + hit.id;
+      $('ytLoad').click();
+      setTimeout(() => $('ytStream').scrollIntoView({ behavior: 'smooth', block: 'center' }), 600);
+      return 'Found "' + hit.title + '". Loading it with its lyrics. When the song card says Found, tap "Play on the watch speaker" and share THIS TAB with audio.';
     }
 
     // timers
@@ -1009,7 +1051,7 @@ $('notif').onclick = () => {
     try { out = await handle(text); } catch (e) { out = 'That failed: ' + (e && e.message ? e.message : e); }
     if (out == null) return;
     const el = $('cmdOut');
-    if (!/<a /.test(el.innerHTML) || !/Song:/.test(out)) { if (!/^Title and artist/.test(out)) el.textContent = out; }
+    if (!/^Search failed/.test(out)) el.textContent = out;
     hist.unshift('“' + text.replace(/</g, '&lt;') + '” → ' + out.replace(/</g, '&lt;'));
     hist.length = Math.min(hist.length, 5);
     $('cmdHist').innerHTML = hist.join('<br>');
