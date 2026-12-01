@@ -127,7 +127,7 @@
       <select id="ytRate"><option value="16000" selected>Better (16 kHz)</option><option value="8000">Safer (8 kHz)</option></select></div>
     <button id="ytStream" disabled>Play on the watch speaker</button>
     <div id="ytInfo" class="small" style="margin-top:8px"></div>
-    <div id="ytBox" style="margin-top:8px"><div id="ytPlayer"></div></div>
+    <div style="position:relative;margin-top:8px;border-radius:10px;overflow:hidden"><div id="ytBox"><div id="ytPlayer"></div></div><div style="position:absolute;left:0;right:0;top:0;height:64px;background:#000;pointer-events:none" title="hides the video title"></div></div>
   </section>
 
   <section class="card">
@@ -984,7 +984,9 @@ $('notif').onclick = () => {
     }
     const song = text.match(/^(?:please\s+)?(?:can you\s+)?(?:play|put on|listen to|joue|jouer|mets)\s+(?:the song\s+|la chanson\s+)?(.+)$/i);
     if (song && !has(/\bgif\b|\btimer\b/)) {
-      const q = song[1].replace(/\s+(?:on|sur)\s+youtube\s*$/i, '').trim();
+      let q = song[1].trim();
+      const tail = /\s+(?:(?:on|sur|via|through|using|with|from|in|to|at|avec|dans)\s+(?:the\s+|my\s+|le\s+|la\s+|mon\s+|ma\s+)?(?:youtube|you tube|yt|companion|watch|speaker|speakers|companion speaker|watch speaker|haut[- ]?parleur|montre)(?:\s+(?:speaker|speakers|watch|companion|haut[- ]?parleur))?|please|s'il te pla[iî]t|now)\s*$/i;
+      for (let i = 0; i < 5 && tail.test(q); i++) q = q.replace(tail, '').trim();
       let title = q, artist = '';
       const by = q.match(/^(.+?)\s+(?:by|de|par)\s+(.+)$/i);
       if (by) { title = by[1].trim(); artist = by[2].trim(); }
