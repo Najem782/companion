@@ -564,6 +564,7 @@ $('ytLoad').onclick = async () => {
   const id = ytVideoId($('ytUrl').value);
   if (!id) { ytInfo('Paste a valid YouTube link first.'); return; }
   try {
+    ytLyricsDone = false;
     ytInfo('Loading the player...');
     await ytLoadApi();
     if (ytPlayer) { ytPlayer.destroy(); ytPlayer = null; $('ytBox').innerHTML = '<div id="ytPlayer"></div>'; }
@@ -571,7 +572,7 @@ $('ytLoad').onclick = async () => {
       videoId: id, width: '100%', height: '200',
       playerVars: { playsinline: 1 },
       events: {
-        onReady: async () => {
+        onReady: async () => { try {
           const dur = ytPlayer.getDuration();
           const title = $('ytTitle').value.trim(), artist = $('ytArtist').value.trim();
           ytInfo('Looking for synced lyrics...');
@@ -583,7 +584,7 @@ $('ytLoad').onclick = async () => {
           const extra = dur - (hit.duration || dur);
           if (extra >= 2 && extra <= 45) { $('ytOff').value = (-extra).toFixed(1); }   // video has an intro
           ytInfo('Found: ' + hit.trackName + ' - ' + hit.artistName + ' (' + ytLines.length + ' word groups). ' + (extra >= 2 && extra <= 45 ? 'The video is ' + extra.toFixed(0) + ' s longer than the lyrics, so the offset was set to -' + extra.toFixed(0) + ' s. ' : '') + 'Press play in the player.');
-        },
+        } finally { ytLyricsDone = true; } },
         onStateChange: e => {
           if (e.data === 0) { safeCtrl('LYR:END'); if (streamRun) streamStop('Song ended.'); }   // ended
           if (e.data === 1) { ytIdx = -9; }                    // playing again: resend the current line
@@ -698,7 +699,7 @@ $('songSend').onclick = async () => {
 
 
 // ---------- Live sound: this page's audio -> Bluetooth -> watch speaker ----------
-let streamRun = false, streamParts = null;
+let streamRun = false, streamParts = null, preMsP = null, ytLyricsDone = true;
 let ytLastP = -1, ytLastAt = 0, cueNext = 0, cueLastPt = -1;
 function ytNow() {                                            // smooth player clock (the API only updates a few times a second)
   const p = ytPlayer.getCurrentTime(), n = performance.now();
@@ -721,7 +722,9 @@ async function streamStart() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) { ytInfo('This needs Chrome or Edge on a PC. Phones cannot share tab sound.'); return; }
   let ms;
   try {
-    ms = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { suppressLocalAudioPlayback: true }, preferCurrentTab: true, selfBrowserSurface: 'include', systemAudio: 'include' });
+    const pre = preMsP; preMsP = null;
+    if (pre) ms = await pre;
+    if (!ms) ms = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { suppressLocalAudioPlayback: true }, preferCurrentTab: true, selfBrowserSurface: 'include', systemAudio: 'include' });
   } catch (e) { ytInfo('Sharing was cancelled.'); return; }
   if (!ms.getAudioTracks().length) { ms.getTracks().forEach(t => t.stop()); ytInfo('No sound was shared. Try again and tick "Also share tab audio".'); return; }
   ms.getVideoTracks().forEach(t => { t.enabled = false; });
@@ -999,9 +1002,19 @@ $('notif').onclick = () => {
         return 'Search failed. Title and artist are filled in below.';
       }
       $('ytUrl').value = 'https://www.youtube.com/watch?v=' + hit.id;
+      if (streamRun) await streamStop();
       $('ytLoad').click();
-      setTimeout(() => $('ytStream').scrollIntoView({ behavior: 'smooth', block: 'center' }), 600);
-      return 'Found "' + hit.title + '". Loading it with its lyrics. When the song card says Found, tap "Play on the watch speaker" and share THIS TAB with audio.';
+      const t0 = Date.now();
+      await sleep(300);
+      while ((!ytPlayer || !ytLyricsDone) && Date.now() - t0 < 25000) await sleep(200);
+      if (!isOn()) { if (preMsP) { preMsP.then(m => m && m.getTracks().forEach(x => x.stop())).catch(() => {}); preMsP = null; } return 'Found "' + hit.title + '", but connect to the watch first, then say it again.'; }
+      if (preMsP) { await streamStart(); return 'Playing "' + hit.title + '" on the watch speaker.'; }
+      const b = document.createElement('button');
+      b.textContent = '▶ Play on the watch speaker';
+      b.onclick = () => { b.remove(); streamStart(); };
+      $('cmdOut').textContent = 'Found "' + hit.title + '". Tap once to start it (the browser needs your tap): ';
+      $('cmdOut').appendChild(b);
+      return null;
     }
 
     // timers
@@ -1059,7 +1072,15 @@ $('notif').onclick = () => {
     $('cmdHist').innerHTML = hist.join('<br>');
     log(text + ' → ' + out);
   }
-  $('cmdGo').onclick = () => { const v = $('cmdText').value; $('cmdText').value = ''; run(v); };
+  $('cmdGo').onclick = () => {
+    const v = $('cmdText').value; $('cmdText').value = '';
+    // a song command needs the browser's "share tab audio" prompt, which only opens from a tap, so ask now
+    if (/^\s*(?:please\s+|can you\s+)*(?:play|put on|listen to|joue|jouer|mets)\b/i.test(v) && !/\bgif\b|\btimer\b/i.test(v) && !streamRun && !preMsP && ctrl && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
+      $('cmdOut').textContent = 'In the box that just opened, choose "This Tab" and tick "Also share tab audio".';
+      preMsP = navigator.mediaDevices.getDisplayMedia({ video: true, audio: { suppressLocalAudioPlayback: true }, preferCurrentTab: true, selfBrowserSurface: 'include', systemAudio: 'include' }).catch(() => { preMsP = null; return null; });
+    }
+    run(v);
+  };
   $('cmdText').addEventListener('keydown', e => { if (e.key === 'Enter') $('cmdGo').click(); });
 
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
