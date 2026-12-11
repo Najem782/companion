@@ -73,6 +73,14 @@
     <canvas id="mirPrev" width="150" height="150" style="display:none;width:150px;height:150px;border-radius:50%;margin:10px auto 0;background:#000;border:1px solid var(--line)"></canvas>
   </section>
 
+  <section class="card" id="wxCard">
+    <h2>🌤️ Weather on the watch</h2>
+    <div class="small">The page looks up the weather (free service, no account) and sends it to the watch. Swipe the watch to its weather page, or say "what's the weather". It updates by itself every 30 minutes while connected.</div>
+    <div class="row" style="margin-top:8px"><input id="wxCity" type="text" placeholder="City, e.g. Tunis" value="Tunis" style="margin:0"><button id="wxGo" style="margin:0">Update</button></div>
+    <div class="btns"><button id="wxGps" class="alt">Use my location</button></div>
+    <div id="wxInfo" class="small" style="margin-top:8px">Nothing sent yet.</div>
+  </section>
+
   <section class="card">
     <h2>🖼️ Send a GIF / picture</h2>
     <div class="row" style="margin:0"><input id="gifUrl" type="text" placeholder="Paste a GIF link (Giphy, imgur, direct .gif...)" style="margin:0"><button id="gifLoad" class="alt" style="margin:0">Load</button></div>
@@ -181,6 +189,7 @@
       <option value="1">Singing face with mic</option>
     </select>
     <div class="small">You can also hold your finger on the watch screen for a moment to switch.</div>
+    <div class="row" style="margin-top:14px"><span>Eye colour</span><input type="color" id="eyeCol" value="#ffcd46" style="width:56px;height:34px;border:0;background:none"></div>
     <div class="small" style="margin-top:14px">Test notification</div>
     <input id="ntitle" type="text" placeholder="Title" maxlength="30">
     <input id="ntext" type="text" placeholder="Text" maxlength="120">
@@ -1039,6 +1048,14 @@ $('notif').onclick = () => {
       $('mirCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
       return 'Opening the screen section. Press "2. Choose what to show" (the browser needs your tap).';
     }
+    if (has(/\b(weather|forecast|temperature|m[ée]t[ée]o|how (hot|cold|warm)|is it (raining|sunny|cold|hot|warm))\b/)) {
+      try { return await window.companionWeather(true); } catch (e) { return 'Weather failed: ' + (e && e.message ? e.message : e); }
+    }
+    {
+      const cols = { yellow: 'ffcd46', amber: 'ffb000', orange: 'ff8c1a', green: '5ee06a', blue: '4aa3ff', cyan: '2bd9d9', red: 'ff4d4d', pink: 'ff7ac8', purple: 'b07cff', white: 'f2f2f2' };
+      const m = t.match(/\b(?:eyes?|eye colou?r)\b.*\b(yellow|amber|orange|green|blue|cyan|red|pink|purple|white)\b/) || t.match(/\b(yellow|amber|orange|green|blue|cyan|red|pink|purple|white)\b.*\beyes?\b/);
+      if (m) { window.companionEyes('#' + cols[m[1]]); return 'Eyes are now ' + m[1] + '.'; }
+    }
     // timers
     if (has(/\b(cancel|stop|clear|delete|remove|kill|annule|annuler|arrete|arrête|supprime)\b.*\b(timer|alarm|countdown|minuteur|chrono)\b/)) {
       if (!isOn()) return 'Connect to the watch first.';
@@ -1255,6 +1272,76 @@ $('notif').onclick = () => {
       }
     }
   }
+})();
+
+// ---------- Weather + eye colour ----------
+(() => {
+  const info = t => { $('wxInfo').textContent = t; };
+  const on = () => !!(device && device.gatt && device.gatt.connected);
+  const NAMES = ['clear', 'partly cloudy', 'cloudy', 'foggy', 'raining', 'raining hard', 'snowing', 'stormy'];
+  const catOf = c => c === 0 ? 0 : c <= 2 ? 1 : c === 3 ? 2 : (c === 45 || c === 48) ? 3 : (c === 65 || c === 82 || c === 67) ? 5 : (c >= 51 && c <= 64) || c === 66 || c === 80 || c === 81 ? 4 : (c >= 71 && c <= 77) || c === 85 || c === 86 ? 6 : c >= 95 ? 7 : 2;
+  async function getJson(url, ms = 9000) {
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
+    try { const r = await fetch(url, { signal: ac.signal }); if (!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); }
+    finally { clearTimeout(t); }
+  }
+  let place = null, lastSent = 0, useGps = false;
+  try { place = JSON.parse(localStorage.getItem('wxPlace') || 'null'); if (place && place.name) $('wxCity').value = place.gps ? $('wxCity').value : place.name; } catch (e) {}
+  async function resolvePlace() {
+    if (useGps) {
+      const pos = await new Promise((res, rej) => navigator.geolocation.getCurrentPosition(res, rej, { timeout: 12000 }));
+      place = { lat: pos.coords.latitude, lon: pos.coords.longitude, name: 'My location', gps: true };
+    } else {
+      const q = $('wxCity').value.trim() || 'Tunis';
+      if (!place || place.gps || place.query !== q) {
+        const g = await getJson('https://geocoding-api.open-meteo.com/v1/search?count=1&language=en&name=' + encodeURIComponent(q));
+        if (!g.results || !g.results.length) throw new Error('I could not find a city called "' + q + '"');
+        const r = g.results[0];
+        place = { lat: r.latitude, lon: r.longitude, name: r.name, query: q };
+      }
+    }
+    try { localStorage.setItem('wxPlace', JSON.stringify(place)); } catch (e) {}
+    return place;
+  }
+  async function update(show) {
+    const p = await resolvePlace();
+    const j = await getJson('https://api.open-meteo.com/v1/forecast?latitude=' + p.lat + '&longitude=' + p.lon +
+      '&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1');
+    const t = Math.round(j.current.temperature_2m), hi = Math.round(j.daily.temperature_2m_max[0]), lo = Math.round(j.daily.temperature_2m_min[0]);
+    const cat = catOf(j.current.weather_code), day = j.current.is_day ? 1 : 0;
+    const text = p.name + ': ' + t + '°C, ' + NAMES[cat] + ' (high ' + hi + '°, low ' + lo + '°).';
+    if (on()) {
+      await writeCtrl('WX:' + t + '|' + hi + '|' + lo + '|' + cat + '|' + day + '|' + String(p.name).slice(0, 22));
+      if (show) await writeCtrl('WXSHOW');
+      lastSent = Date.now();
+      info(text + ' Sent to the watch.');
+    } else {
+      info(text + ' Connect to the watch to send it.');
+    }
+    return text;
+  }
+  window.companionWeather = update;
+  $('wxGo').onclick = async () => { useGps = false; info('Looking up the weather...'); try { await update(true); } catch (e) { info('Weather failed: ' + (e && e.message ? e.message : e)); } };
+  $('wxGps').onclick = async () => {
+    if (!navigator.geolocation) { info('Location is not available in this browser.'); return; }
+    useGps = true; info('Asking for your location...');
+    try { await update(true); } catch (e) { useGps = false; info('Weather failed: ' + (e && e.message ? e.message : e)); }
+  };
+  // keep it fresh while connected (first send happens a few seconds after connecting)
+  setInterval(async () => {
+    if (!on() || busy || Date.now() - lastSent < 30 * 60 * 1000) return;
+    lastSent = Date.now();
+    try { await update(false); } catch (e) { lastSent = Date.now() - 25 * 60 * 1000; }
+  }, 8000);
+
+  // eye colour
+  const ec = $('eyeCol');
+  try { const c = localStorage.getItem('eyeCol'); if (c) ec.value = c; } catch (e) {}
+  let eyeSentFor = null;
+  const sendEye = async () => { if (!on()) return; try { await writeCtrl('EYE:' + ec.value.slice(1)); eyeSentFor = device; } catch (e) {} };
+  ec.onchange = () => { try { localStorage.setItem('eyeCol', ec.value); } catch (e) {} sendEye(); };
+  setInterval(() => { if (on() && eyeSentFor !== device && !busy) sendEye(); }, 3000);
+  window.companionEyes = hex => { ec.value = hex; ec.onchange(); };
 })();
 </script>
 </body>
