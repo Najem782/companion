@@ -55,6 +55,24 @@
     <div id="cmdHist" class="small" style="margin-top:6px"></div>
   </section>
 
+  <section class="card" id="mirCard">
+    <h2>🖥️ Use the watch as a screen</h2>
+    <div class="small">Shows a window, a tab or your whole screen on the watch. USB is smooth (about 8–15 pictures a second); Bluetooth is slow (1–3 a second) but needs no cable. Needs Chrome or Edge on a PC. Hold your finger on the watch screen to leave.</div>
+    <div class="row" style="margin-top:8px"><span>Connection</span>
+      <select id="mirVia"><option value="auto" selected>Automatic (USB if connected)</option><option value="usb">USB only</option><option value="ble">Bluetooth only</option></select></div>
+    <div class="row"><span>Picture</span>
+      <select id="mirFit"><option value="fill" selected>Fill the circle (crop the edges)</option><option value="fit">Show everything (black bars)</option></select></div>
+    <div class="row"><span>Quality</span>
+      <select id="mirQ"><option value="0.5">Fast</option><option value="0.7" selected>Balanced</option><option value="0.85">Sharp</option></select></div>
+    <div class="btns">
+      <button id="mirUsb" class="alt">1. Connect USB cable (optional)</button>
+      <button id="mirGo">2. Choose what to show</button>
+      <button id="mirStop" class="alt" disabled>Stop</button>
+    </div>
+    <div id="mirInfo" class="small" style="margin-top:8px">Not running.</div>
+    <canvas id="mirPrev" width="150" height="150" style="display:none;width:150px;height:150px;border-radius:50%;margin:10px auto 0;background:#000;border:1px solid var(--line)"></canvas>
+  </section>
+
   <section class="card">
     <h2>🖼️ Send a GIF / picture</h2>
     <div class="row" style="margin:0"><input id="gifUrl" type="text" placeholder="Paste a GIF link (Giphy, imgur, direct .gif...)" style="margin:0"><button id="gifLoad" class="alt" style="margin:0">Load</button></div>
@@ -1017,6 +1035,10 @@ $('notif').onclick = () => {
       return null;
     }
 
+    if (has(/\b(mirror|external display|second screen|screen share|show my screen|use .*as a (screen|display|monitor))\b/)) {
+      $('mirCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return 'Opening the screen section. Press "2. Choose what to show" (the browser needs your tap).';
+    }
     // timers
     if (has(/\b(cancel|stop|clear|delete|remove|kill|annule|annuler|arrete|arrête|supprime)\b.*\b(timer|alarm|countdown|minuteur|chrono)\b/)) {
       if (!isOn()) return 'Connect to the watch first.';
@@ -1104,6 +1126,135 @@ $('notif').onclick = () => {
     rec.onend = () => { listening = false; $('cmdMic').textContent = '🎤'; };
     try { rec.start(); } catch (e) { $('cmdOut').textContent = 'Could not start the microphone.'; }
   };
+})();
+
+// ---------- Screen mirror: the watch as an external display ----------
+(() => {
+  const info = t => { $('mirInfo').textContent = t; };
+  let port = null, writer = null, reader = null, ms = null, run = false, usbUsable = false, vid = null;
+  const cv = document.createElement('canvas'), cx = cv.getContext('2d');
+  const prev = $('mirPrev'), px = prev.getContext('2d');
+  const hasSerial = !!navigator.serial;
+  if (!hasSerial) { $('mirUsb').disabled = true; $('mirUsb').title = 'USB needs Chrome or Edge on a PC'; }
+
+  $('mirUsb').onclick = async () => {
+    if (!hasSerial) { info('USB needs Chrome or Edge on a PC. Bluetooth still works.'); return; }
+    try {
+      if (port) { try { reader && reader.cancel(); } catch (e) {} try { writer && writer.releaseLock(); } catch (e) {} try { await port.close(); } catch (e) {} port = writer = reader = null; usbUsable = false; $('mirUsb').textContent = '1. Connect USB cable (optional)'; info('USB disconnected.'); return; }
+      info('Pick the board in the list (close the Arduino Serial Monitor first, it blocks the port).');
+      port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 921600 });
+      try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (e) {}
+      writer = port.writable.getWriter();
+      usbUsable = true;
+      $('mirUsb').textContent = 'USB connected (tap to disconnect)';
+      info('USB connected. Now press "2. Choose what to show".');
+      (async () => {                                           // the watch prints MIR:OFF when you leave on the watch
+        reader = port.readable.getReader();
+        let tail = '';
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            tail = (tail + dec.decode(value)).slice(-200);
+            if (tail.includes('MIR:OFF')) { tail = ''; if (run) mirStop('Stopped on the watch.'); }
+          }
+        } catch (e) {}
+        try { reader.releaseLock(); } catch (e) {}
+      })();
+    } catch (e) { port = writer = null; usbUsable = false; info('Could not open USB: ' + (e && e.message ? e.message : e)); }
+  };
+
+  function mirStop(msg) {
+    if (!run && !ms) return;
+    run = false;
+    if (ms) { ms.getTracks().forEach(t => t.stop()); ms = null; }
+    if (vid) { vid.srcObject = null; vid = null; }
+    busy = false; refreshButtons();
+    $('mirGo').textContent = '2. Choose what to show'; $('mirStop').disabled = true; prev.style.display = 'none';
+    if (ctrl && device && device.gatt && device.gatt.connected) { writeCtrl('MIRX').catch(() => {}); }
+    info(msg || 'Stopped.');
+  }
+  $('mirStop').onclick = () => mirStop('Stopped.');
+
+  $('mirGo').onclick = async () => {
+    if (run) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) { info('This needs Chrome or Edge on a PC.'); return; }
+    const via = $('mirVia').value;
+    const bleOk = !!(device && device.gatt && device.gatt.connected);
+    if (via === 'usb' && !usbUsable) { info('Connect the USB cable first (button 1), or choose Automatic.'); return; }
+    if (via === 'ble' && !bleOk) { info('Connect Bluetooth first (the Connect button at the top).'); return; }
+    if (via === 'auto' && !usbUsable && !bleOk) { info('Connect USB (button 1) or Bluetooth (Connect, top of the page) first.'); return; }
+    try {
+      ms = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 15 }, audio: false });
+    } catch (e) { info('Nothing was chosen.'); return; }
+    vid = document.createElement('video'); vid.muted = true; vid.playsInline = true; vid.srcObject = ms;
+    try { await vid.play(); } catch (e) {}
+    ms.getVideoTracks()[0].addEventListener('ended', () => mirStop('Sharing stopped.'));
+    run = true;
+    $('mirGo').textContent = 'Showing on the watch…'; $('mirStop').disabled = false; prev.style.display = 'block';
+    mirLoop();
+  };
+
+  function grab(S) {
+    cv.width = cv.height = S;
+    cx.fillStyle = '#000'; cx.fillRect(0, 0, S, S);
+    cx.save(); cx.beginPath(); cx.arc(S / 2, S / 2, S / 2, 0, Math.PI * 2); cx.clip();
+    const iw = vid.videoWidth || 1280, ih = vid.videoHeight || 720;
+    const k = $('mirFit').value === 'fill' ? Math.max(S / iw, S / ih) : Math.min(S / iw, S / ih);
+    cx.drawImage(vid, (S - iw * k) / 2, (S - ih * k) / 2, iw * k, ih * k);
+    cx.restore();
+    px.drawImage(cv, 0, 0, 150, 150);
+  }
+  const toJpeg = (q) => new Promise(r => cv.toBlob(b => r(b), 'image/jpeg', q));
+
+  async function mirLoop() {
+    let frames = 0, t0 = performance.now(), shown = '';
+    let usbFails = 0;
+    while (run) {
+      const via = $('mirVia').value;
+      const useUsb = usbUsable && (via === 'usb' || via === 'auto') && usbFails < 3;
+      const bleOk = !!(device && device.gatt && device.gatt.connected);
+      if (!useUsb && !(bleOk && via !== 'usb')) { mirStop('Lost the connection. Reconnect and start again.'); return; }
+      const q = parseFloat($('mirQ').value);
+      try {
+        if (useUsb) {
+          grab(466);
+          let blob = await toJpeg(q);
+          if (blob.size > 110000) blob = await toJpeg(0.4);
+          const body = new Uint8Array(await blob.arrayBuffer());
+          const out = new Uint8Array(6 + body.length);
+          out[0] = 0xA5; out[1] = 0x5A;
+          out[2] = body.length & 255; out[3] = (body.length >> 8) & 255; out[4] = (body.length >> 16) & 255; out[5] = (body.length >> 24) & 255;
+          out.set(body, 6);
+          await writer.write(out);
+          shown = 'USB';
+        } else {
+          grab(232);
+          let blob = await toJpeg(Math.min(q, 0.6));
+          if (blob.size > 110000) blob = await toJpeg(0.4);
+          const body = new Uint8Array(await blob.arrayBuffer());
+          busy = true;
+          const w = waitStatus(4000);
+          await writeCtrl('MIR:' + body.length);
+          for (let a = 0; a < body.length; a += 180) await writeChunk(body.subarray(a, Math.min(a + 180, body.length)));
+          await writeCtrl('MIREND');
+          const r = await w;
+          if (r === 'MIRX') { mirStop('Stopped on the watch.'); return; }
+          if (r !== 'FOK') throw new Error('the watch said ' + r);
+          shown = 'Bluetooth';
+        }
+        frames++;
+        const now = performance.now();
+        if (now - t0 > 1000) { info('Showing on the watch over ' + shown + ': ' + (frames * 1000 / (now - t0)).toFixed(1) + ' pictures per second. Hold your finger on the watch to leave.'); frames = 0; t0 = now; }
+        if (useUsb) await sleep(Math.max(0, 66 - 0));         // at most about 15 per second
+      } catch (e) {
+        if (useUsb) { usbFails++; if (usbFails >= 3 && via === 'auto' && bleOk) info('USB failed, switching to Bluetooth.'); else if (usbFails >= 3) { mirStop('USB write failed: ' + (e && e.message ? e.message : e)); return; } }
+        else { mirStop('Bluetooth failed: ' + (e && e.message ? e.message : e)); return; }
+        await sleep(100);
+      }
+    }
+  }
 })();
 </script>
 </body>
