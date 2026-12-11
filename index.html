@@ -63,7 +63,12 @@
     <div class="row"><span>Picture</span>
       <select id="mirFit"><option value="fill" selected>Fill the circle (crop the edges)</option><option value="fit">Show everything (black bars)</option></select></div>
     <div class="row"><span>Quality</span>
-      <select id="mirQ"><option value="0.5">Fast</option><option value="0.7" selected>Balanced</option><option value="0.85">Sharp</option></select></div>
+      <select id="mirQ"><option value="0.6">Fast</option><option value="0.8">Balanced</option><option value="0.92" selected>Sharp</option></select></div>
+    <div class="row"><span>Zoom <b id="mirZv">1.0x</b></span><input type="range" id="mirZ" min="10" max="50" value="10" style="flex:1"></div>
+    <div class="row"><span>Move left / right</span><input type="range" id="mirPX" min="0" max="100" value="50" style="flex:1"></div>
+    <div class="row"><span>Move up / down</span><input type="range" id="mirPY" min="0" max="100" value="50" style="flex:1"></div>
+    <label><input type="checkbox" id="mirSharp" checked> Sharpen text</label>
+    <div class="small">The watch is only 466 pixels wide, so a whole 1080p screen is too small to read. Zoom in on the part you want, like a window or a video.</div>
     <div class="btns">
       <button id="mirUsb" class="alt">1. Connect USB cable (optional)</button>
       <button id="mirGo">2. Choose what to show</button>
@@ -1213,21 +1218,88 @@ $('notif').onclick = () => {
     mirLoop();
   };
 
+  const mid = document.createElement('canvas'), mx = mid.getContext('2d');
   function grab(S) {
+    const iw = vid.videoWidth || 1280, ih = vid.videoHeight || 720;
+    const zoom = parseInt($('mirZ').value, 10) / 10;
+    $('mirZv').textContent = zoom.toFixed(1) + 'x';
+    let sx = 0, sy = 0, sw = iw, sh = ih, dx = 0, dy = 0, dw = S, dh = S;
+    if ($('mirFit').value === 'fit' && zoom <= 1.05) {                 // whole picture with black bars
+      const k = Math.min(S / iw, S / ih);
+      dw = iw * k; dh = ih * k; dx = (S - dw) / 2; dy = (S - dh) / 2;
+    } else {                                                          // a square piece, zoomed and movable
+      const side = Math.min(iw, ih) / zoom;
+      sw = sh = side;
+      sx = (iw - side) * parseInt($('mirPX').value, 10) / 100;
+      sy = (ih - side) * parseInt($('mirPY').value, 10) / 100;
+    }
+    // shrink in two steps so thin lines and text stay clean
+    let src = vid, sX = sx, sY = sy, sW = sw, sH = sh;
+    if (sw > dw * 2.2) {
+      const m = Math.round(dw * 2);
+      mid.width = Math.round(m * (sw / sh)); mid.height = m;
+      mx.imageSmoothingEnabled = true; mx.imageSmoothingQuality = 'high';
+      mx.drawImage(vid, sx, sy, sw, sh, 0, 0, mid.width, mid.height);
+      src = mid; sX = 0; sY = 0; sW = mid.width; sH = mid.height;
+    }
     cv.width = cv.height = S;
+    cx.imageSmoothingEnabled = true; cx.imageSmoothingQuality = 'high';
     cx.fillStyle = '#000'; cx.fillRect(0, 0, S, S);
     cx.save(); cx.beginPath(); cx.arc(S / 2, S / 2, S / 2, 0, Math.PI * 2); cx.clip();
-    const iw = vid.videoWidth || 1280, ih = vid.videoHeight || 720;
-    const k = $('mirFit').value === 'fill' ? Math.max(S / iw, S / ih) : Math.min(S / iw, S / ih);
-    cx.drawImage(vid, (S - iw * k) / 2, (S - ih * k) / 2, iw * k, ih * k);
+    cx.drawImage(src, sX, sY, sW, sH, dx, dy, dw, dh);
     cx.restore();
+    if ($('mirSharp').checked) {                                      // light sharpening (unsharp mask)
+      const img = cx.getImageData(0, 0, S, S), d = img.data, o = new Uint8ClampedArray(d), W4 = S * 4, k = 0.6;
+      for (let y = 1; y < S - 1; y++) {
+        for (let x = 1; x < S - 1; x++) {
+          const i = y * W4 + x * 4;
+          for (let c = 0; c < 3; c++) {
+            const v = o[i + c], n = (o[i + c - 4] + o[i + c + 4] + o[i + c - W4] + o[i + c + W4]) / 4;
+            d[i + c] = v + (v - n) * k;
+          }
+        }
+      }
+      cx.putImageData(img, 0, 0);
+    }
     px.drawImage(cv, 0, 0, 150, 150);
   }
   const toJpeg = (q) => new Promise(r => cv.toBlob(b => r(b), 'image/jpeg', q));
 
+  // --- change detection: a tiny 32x32 copy of the picture tells us whether anything moved ---
+  const th = document.createElement('canvas'); th.width = th.height = 32;
+  const tcx = th.getContext('2d', { willReadFrequently: true });
+  let lastTh = null, lastKey = '';
+  function thumbChanged(commit) {
+    tcx.drawImage(vid, 0, 0, 32, 32);
+    const d = tcx.getImageData(0, 0, 32, 32).data;
+    const key = $('mirZ').value + '|' + $('mirPX').value + '|' + $('mirPY').value + '|' + $('mirFit').value;
+    let ch = !lastTh || key !== lastKey;
+    if (!ch) { let sum = 0; for (let i = 0; i < d.length; i += 4) sum += Math.abs(d[i] - lastTh[i]) + Math.abs(d[i + 1] - lastTh[i + 1]) + Math.abs(d[i + 2] - lastTh[i + 2]); ch = sum / 1024 > 1.2; }
+    if (commit) { lastTh = d; lastKey = key; }
+    return ch;
+  }
+  const jpegBelow = async (limit, q) => { let b = await toJpeg(q); for (const k of [0.7, 0.55, 0.4]) { if (b.size <= limit) break; b = await toJpeg(Math.min(q, k)); } return new Uint8Array(await b.arrayBuffer()); };
+
+  // sends one picture over Bluetooth; a still picture can be abandoned half way when the screen starts moving again
+  async function bleSend(body, abortable) {
+    busy = true;
+    await writeCtrl('MIR:' + body.length);
+    let n = 0;
+    for (let a = 0; a < body.length; a += 240) {
+      await writeChunk(body.subarray(a, Math.min(a + 240, body.length)));
+      if (abortable && ++n % 12 === 0 && run && thumbChanged(false)) return false;
+    }
+    const w = waitStatus(5000);
+    await writeCtrl('MIREND');
+    const r = await w;
+    if (r === 'MIRX') { mirStop('Stopped on the watch.'); return null; }
+    if (r !== 'FOK') throw new Error('the watch said ' + r);
+    return true;
+  }
+
   async function mirLoop() {
-    let frames = 0, t0 = performance.now(), shown = '';
-    let usbFails = 0;
+    let frames = 0, bytes = 0, t0 = performance.now(), shown = '';
+    let usbFails = 0, stableSince = performance.now(), sharpDone = false, lastKeep = 0, sentAny = false;
     while (run) {
       const via = $('mirVia').value;
       const useUsb = usbUsable && (via === 'usb' || via === 'auto') && usbFails < 3;
@@ -1237,34 +1309,42 @@ $('notif').onclick = () => {
       try {
         if (useUsb) {
           grab(466);
-          let blob = await toJpeg(q);
-          if (blob.size > 110000) blob = await toJpeg(0.4);
-          const body = new Uint8Array(await blob.arrayBuffer());
+          const body = await jpegBelow(110000, q);
           const out = new Uint8Array(6 + body.length);
           out[0] = 0xA5; out[1] = 0x5A;
           out[2] = body.length & 255; out[3] = (body.length >> 8) & 255; out[4] = (body.length >> 16) & 255; out[5] = (body.length >> 24) & 255;
           out.set(body, 6);
           await writer.write(out);
-          shown = 'USB';
+          bytes += out.length; shown = 'USB'; frames++;
+          await sleep(66);
         } else {
-          grab(232);
-          let blob = await toJpeg(Math.min(q, 0.6));
-          if (blob.size > 110000) blob = await toJpeg(0.4);
-          const body = new Uint8Array(await blob.arrayBuffer());
-          busy = true;
-          const w = waitStatus(4000);
-          await writeCtrl('MIR:' + body.length);
-          for (let a = 0; a < body.length; a += 180) await writeChunk(body.subarray(a, Math.min(a + 180, body.length)));
-          await writeCtrl('MIREND');
-          const r = await w;
-          if (r === 'MIRX') { mirStop('Stopped on the watch.'); return; }
-          if (r !== 'FOK') throw new Error('the watch said ' + r);
-          shown = 'Bluetooth';
+          // Bluetooth: quick small pictures while the screen moves, one sharp picture once it stands still
+          const now = performance.now();
+          const changed = thumbChanged(true);
+          if (changed) { stableSince = now; sharpDone = false; }
+          if (changed || !sentAny) {
+            grab(232);
+            const body = await jpegBelow(40000, Math.min(q, 0.7));
+            const ok = await bleSend(body, false);
+            if (ok === null) return;
+            sentAny = true; bytes += body.length; frames++; shown = 'Bluetooth, moving';
+          } else if (!sharpDone && now - stableSince > 450) {
+            grab(466);
+            const body = await jpegBelow(110000, Math.max(q, 0.85));
+            info('Sending a sharp picture over Bluetooth (' + Math.round(body.length / 1024) + ' KB)...');
+            const ok = await bleSend(body, true);
+            if (ok === null) return;
+            if (ok) { sharpDone = true; bytes += body.length; frames++; shown = 'Bluetooth, sharp'; lastKeep = performance.now(); }
+          } else {
+            if (performance.now() - lastKeep > 2500) { await writeCtrl('MIRK'); lastKeep = performance.now(); }
+            await sleep(80);
+          }
         }
-        frames++;
-        const now = performance.now();
-        if (now - t0 > 1000) { info('Showing on the watch over ' + shown + ': ' + (frames * 1000 / (now - t0)).toFixed(1) + ' pictures per second. Hold your finger on the watch to leave.'); frames = 0; t0 = now; }
-        if (useUsb) await sleep(Math.max(0, 66 - 0));         // at most about 15 per second
+        const t1 = performance.now();
+        if (t1 - t0 > 1500 && frames) {
+          info('Showing on the watch (' + shown + '): ' + (frames * 1000 / (t1 - t0)).toFixed(1) + ' pictures per second, ' + Math.round(bytes / 1024 / ((t1 - t0) / 1000)) + ' KB/s. Hold your finger on the watch to leave.');
+          frames = 0; bytes = 0; t0 = t1;
+        }
       } catch (e) {
         if (useUsb) { usbFails++; if (usbFails >= 3 && via === 'auto' && bleOk) info('USB failed, switching to Bluetooth.'); else if (usbFails >= 3) { mirStop('USB write failed: ' + (e && e.message ? e.message : e)); return; } }
         else { mirStop('Bluetooth failed: ' + (e && e.message ? e.message : e)); return; }
